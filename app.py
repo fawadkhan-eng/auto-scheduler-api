@@ -15,7 +15,6 @@ def solve_schedule():
         model = cp_model.CpModel()
         shifts = {}
         shift_types = ['A', 'B', 'C', 'OFF', 'ST', 'AL', 'MC', 'UL', 'OL']
-        working_shifts = ['A', 'B', 'C']
         
         # 1. CREATE VARIABLES
         for e in range(len(employees)):
@@ -23,7 +22,9 @@ def solve_schedule():
                 for s in shift_types:
                     shifts[(e, d, s)] = model.NewBoolVar(f'shift_e{e}_d{d}_s{s}')
 
-        # 2. HARD CONSTRAINTS
+        objective_terms = []
+
+        # 2. HARD CONSTRAINTS (Must obey physics, leaves, and rests)
         for e, emp in enumerate(employees):
             # A. Exactly one shift per day
             for d in range(num_days):
@@ -34,7 +35,7 @@ def solve_schedule():
                 if al_day < num_days:
                     model.Add(shifts[(e, al_day, 'AL')] == 1)
 
-            # C. Overlap Days (Strict History)
+            # C. Overlap Days (Strict History from July)
             for d in range(overlap_days):
                 hist_s = emp['last7'][7 - overlap_days + d].upper()
                 if hist_s in shift_types and d not in emp['leave_indices']:
@@ -50,7 +51,6 @@ def solve_schedule():
                 start_d = overlap_days + (w * 7)
                 end_d = start_d + 7
                 
-                # Count ALs in this week
                 als_in_week = sum(1 for d in range(start_d, end_d) if d in emp['leave_indices'])
                 expected_rests = emp['limit']
                 if expected_rests + als_in_week > 7:
@@ -60,22 +60,32 @@ def solve_schedule():
                         [shifts[(e, d, 'ST')] for d in range(start_d, end_d)]
                 model.Add(sum(rests) == expected_rests)
 
-        # 3. BRAND MINIMUMS (The crucial fix)
+        # 3. SOFT CONSTRAINTS (Brand Minimums) - Allows schedule to print even if short!
         for d in range(overlap_days, num_days):
             for b_name, b_reqs in brand_targets.items():
                 capable_emps = [e for e, emp in enumerate(employees) if b_name in emp['brands']]
                 if capable_emps:
-                    model.Add(sum(shifts[(e, d, 'A')] for e in capable_emps) >= b_reqs['minA'])
-                    model.Add(sum(shifts[(e, d, 'B')] for e in capable_emps) >= b_reqs['minB'])
-                    model.Add(sum(shifts[(e, d, 'C')] for e in capable_emps) >= b_reqs['minC'])
+                    for shift_val, min_req in [('A', b_reqs['minA']), ('B', b_reqs['minB']), ('C', b_reqs['minC'])]:
+                        if min_req > 0:
+                            # Create a "shortage" variable
+                            shortage = model.NewIntVar(0, min_req, f'shortage_d{d}_{b_name}_{shift_val}')
+                            
+                            # Shift Count + Shortage must meet the minimum
+                            model.Add(sum(shifts[(e, d, shift_val)] for e in capable_emps) + shortage >= min_req)
+                            
+                            # Massive penalty for every single seat we are short
+                            objective_terms.append(shortage * -10000)
+
+        # Maximize the score (which means minimizing the shortages)
+        model.Maximize(sum(objective_terms))
 
         # 4. SOLVE
         solver = cp_model.CpSolver()
-        solver.parameters.max_time_in_seconds = 120.0 # 2 minute limit
+        solver.parameters.max_time_in_seconds = 45.0 # Forces answer before Google times out
         status = solver.Solve(model)
 
-        if status == cp_model.OPTIMAL or status == cp_model.FEASIBLE:
-            # Build output schedule
+        # Because we softened the headcount constraints, it will ALWAYS be FEASIBLE now.
+        if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
             output = {}
             for e, emp in enumerate(employees):
                 emp_schedule = []
@@ -87,7 +97,7 @@ def solve_schedule():
                 output[emp['id']] = emp_schedule
             return jsonify({"status": "success", "schedule": output})
         else:
-            return jsonify({"status": "failed", "message": "The constraints are mathematically impossible (likely not enough staff for the minimums)."})
+            return jsonify({"status": "failed", "message": "Failed. Check if rest limits + leaves force a literal impossible week (e.g. 8 leaves in 7 days)."})
 
     except Exception as ex:
         return jsonify({"status": "error", "message": str(ex)})
